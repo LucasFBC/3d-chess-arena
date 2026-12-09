@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3D Chess Arena — You vs Robot</title>
+<style>
+:root{color-scheme:dark;--bg:#101923;--panel:#182431;--line:#354657;--text:#f4f2ec;--muted:#b8c4ce;--accent:#d18a35}
+*{box-sizing:border-box}body{margin:0;background:linear-gradient(135deg,#0d141d,#1a2632);color:var(--text);font:15px system-ui,Arial,sans-serif}
+main{max-width:1000px;margin:auto;padding:18px;display:grid;gap:13px}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+h1{font-size:clamp(21px,4vw,30px);margin:0}.sub{color:var(--muted);font-size:13px}
+.stage{height:min(65vh,600px);min-height:350px;position:relative;overflow:hidden;border-radius:16px;border:1px solid #354657;background:#080d14;touch-action:none}
+canvas{display:block;width:100%;height:100%;touch-action:none}
+.hud{position:absolute;left:12px;top:12px;background:#101923e8;color:#fff;padding:9px 12px;border-radius:10px;font-size:13px;pointer-events:none}
+.controls,.players{display:flex;gap:9px;flex-wrap:wrap;align-items:center}
+button,select{background:#202f3d;color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px 13px;font:600 13px system-ui;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#17120c}
+button:disabled{opacity:.45;cursor:not-allowed}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:13px;padding:13px}
+.players{justify-content:space-between}.muted{color:var(--muted);font-size:12px}
+#history{font-size:13px;color:var(--muted);line-height:1.7;max-height:100px;overflow:auto;overflow-wrap:anywhere}
+@media(max-width:600px){main{padding:10px}.stage{min-height:320px;height:52vh}}
+</style>
+</head>
+<body>
+<main>
+<header><div><h1>♟ 3D Chess Arena</h1><div class="sub">You are White. The robot plays Black.</div></div>
+<label class="sub">Robot difficulty&nbsp; <select id="difficulty"><option value="easy">Easy</option><option value="medium" selected>Medium</option><option value="hard">Hard</option></select></label></header>
+<div class="stage" id="stage"><div class="hud" id="status">Loading chess arena…</div></div>
+<div class="controls">
+<button class="primary" id="new">New game</button><button id="undo">Undo move</button><button id="draw">Offer draw</button><button id="resign">Resign</button>
+<button id="voice">Robot voice: On</button><button id="resetcam">Reset camera</button>
+</div>
+<div class="panel players"><div><b>You: White</b><div class="muted">Tap a white piece, then tap its destination square.</div></div><div style="text-align:right"><b>Robot: Black</b><div class="muted" id="turn">White to move</div></div></div>
+<div class="panel"><b>Move history</b><div id="history">The game is ready.</div></div>
+<div class="muted">Camera: press and swipe the empty black area around the board to rotate. Pieces travel square-to-square, including captures and castling.</div>
+<div id="error" class="muted"></div>
+</main>
+<script type="module">
+import * as THREE from 'https://esm.sh/three@0.160.0';
+import { Chess } from 'https://esm.sh/chess.js@1.0.0';
+
+const $=id=>document.getElementById(id), game=new Chess(), files='abcdefgh';
+let scene,camera,renderer,raycaster,mouse,boardGroup,pieceGroup;
+let selected=null,legal=[],voice=true,busy=false,drag=null,resultMessage=null;
+let cameraAngle=Math.atan2(7.7,10.8),cameraRadius=13.3,cameraHeight=9.4;
+const tiles={},pieceAt=new Map(),animations=[];
+const names={p:'Pawn',n:'Knight',b:'Bishop',r:'Rook',q:'Queen',k:'King'};
+const mat=(color,metal=0,rough=.4)=>new THREE.MeshStandardMaterial({color,metalness:metal,roughness:rough});
+scene=new THREE.Scene();scene.background=new THREE.Color(0x080d14);
+camera=new THREE.PerspectiveCamera(37,1,.1,100);
+renderer=new THREE.WebGLRenderer({antialias:true});renderer.setPixelRatio(Math.min(devicePixelRatio,2));renderer.shadowMap.enabled=true;renderer.shadowMap.type=THREE.PCFSoftShadowMap;renderer.outputColorSpace=THREE.SRGBColorSpace;
+$('stage').appendChild(renderer.domElement);
+scene.add(new THREE.HemisphereLight(0xeaf3ff,0x493321,2));
+const sun=new THREE.DirectionalLight(0xffe5bf,3.2);sun.position.set(-5,10,7);sun.castShadow=true;sun.shadow.mapSize.set(2048,2048);scene.add(sun);
+const fill=new THREE.DirectionalLight(0x9ebfff,1.2);fill.position.set(6,5,-5);scene.add(fill);
+const floor=new THREE.Mesh(new THREE.PlaneGeometry(200,200),mat(0x101923,0,.9));floor.rotation.x=-Math.PI/2;floor.position.y=-.48;floor.receiveShadow=true;scene.add(floor);
+boardGroup=new THREE.Group();pieceGroup=new THREE.Group();scene.add(boardGroup,pieceGroup);
+const wood=mat(0x553a28,.1,.5),gold=mat(0xc6a15b,.7,.25);
+const base=new THREE.Mesh(new THREE.BoxGeometry(8.55,.42,8.55),wood);base.position.y=-.23;base.castShadow=true;base.receiveShadow=true;boardGroup.add(base);
+const rim=new THREE.Mesh(new THREE.BoxGeometry(8.68,.09,8.68),gold);rim.position.y=-.02;boardGroup.add(rim);
+for(let r=0;r<8;r++)for(let f=0;f<8;f++){
+ const sq=files[f]+(8-r),tile=new THREE.Mesh(new THREE.BoxGeometry(.99,.12,.99),mat((r+f)%2?0x765039:0xd8c3a0,0,.75));
+ tile.position.set(f-3.5,.055,r-3.5);tile.receiveShadow=true;tile.userData.square=sq;boardGroup.add(tile);tiles[sq]=tile;
+}
+function pieceMesh(type,color){
+ const g=new THREE.Group(),white=color==='w',main=mat(white?0xf5f0df:0x242a33,.18,.27),accent=mat(white?0xb9a06c:0x9b7a49,.72,.25);
+ const add=(geo,m,y,x=0,z=0,sx=1,sy=1,sz=1)=>{const o=new THREE.Mesh(geo,m);o.position.set(x,y,z);o.scale.set(sx,sy,sz);o.castShadow=true;o.receiveShadow=true;g.add(o)};
+ const cyl=(rt,rb,h,y,m=main)=>add(new THREE.CylinderGeometry(rt,rb,h,32),m,y);
+ cyl(.34,.42,.13,.13);cyl(.25,.32,.12,.25,accent);cyl(.19,.24,.25,.42);
+ if(type==='p'){cyl(.15,.19,.2,.63);add(new THREE.SphereGeometry(.18,24,18),main,.83)}
+ if(type==='r'){cyl(.24,.19,.48,.76);cyl(.3,.24,.12,1.06,accent);for(let i=0;i<8;i++){let a=i*Math.PI/4;add(new THREE.BoxGeometry(.14,.18,.14),main,1.18,Math.cos(a)*.22,Math.sin(a)*.22)}}
+ if(type==='n'){cyl(.21,.18,.34,.62);add(new THREE.SphereGeometry(.23,24,20),main,.91,.03,0,.8,1.25,1);add(new THREE.ConeGeometry(.13,.35,4),main,1.15,.13);add(new THREE.SphereGeometry(.035,12,12),accent,.98,.19,.16)}
+ if(type==='b'){cyl(.17,.22,.38,.65);add(new THREE.SphereGeometry(.2,24,20),main,.91);add(new THREE.ConeGeometry(.13,.27,24),accent,1.13);add(new THREE.SphereGeometry(.07,18,12),main,1.28)}
+ if(type==='q'){cyl(.19,.23,.5,.68);cyl(.3,.2,.1,.98,accent);for(let i=0;i<5;i++){let a=i*Math.PI*2/5;add(new THREE.SphereGeometry(.09,16,12),accent,1.16,Math.cos(a)*.23,Math.sin(a)*.23)}add(new THREE.SphereGeometry(.11,18,14),accent,1.29)}
+ if(type==='k'){cyl(.2,.24,.56,.71);cyl(.3,.2,.1,1.03,accent);add(new THREE.BoxGeometry(.09,.43,.09),accent,1.29);add(new THREE.BoxGeometry(.3,.09,.09),accent,1.35)}
+ g.userData={type,color};return g;
+}
+const coords=sq=>[files.indexOf(sq[0])-3.5,8-Number(sq[1])-3.5];
+function squareOf(mesh){return mesh.userData.square}
+function place(mesh,sq){const [x,z]=coords(sq);mesh.position.set(x,.13,z);mesh.userData.square=sq}
+function animatePiece(mesh,toSq,duration=360){
+ const [x,z]=coords(toSq),from=mesh.position.clone(),start=performance.now();
+ animations.push(now=>{const t=Math.min(1,(now-start)/duration),e=t<.5?4*t*t*t:1-Math.pow(-2*t+2,3)/2;
+ mesh.position.x=from.x+(x-from.x)*e;mesh.position.z=from.z+(z-from.z)*e;mesh.position.y=.13+Math.sin(t*Math.PI)*.35;
+ if(t===1){mesh.position.set(x,.13,z);mesh.userData.square=toSq}
+ return t<1;
+ });
+}
+function removePiece(sq){const p=pieceAt.get(sq);if(p){pieceGroup.remove(p);pieceAt.delete(sq)}}
+function syncBoard(animateMove=null){
+ // The existing mesh for the moving piece is retained and animated directly from move.from to move.to.
+ if(!animateMove){
+  for(const p of pieceAt.values())pieceGroup.remove(p);pieceAt.clear();
+  const b=game.board();for(let r=0;r<8;r++)for(let f=0;f<8;f++){const data=b[r][f];if(!data)continue;const sq=files[f]+(8-r),mesh=pieceMesh(data.type,data.color);place(mesh,sq);pieceGroup.add(mesh);pieceAt.set(sq,mesh)}
+  animations.length=0;return;
+ }
+ const m=animateMove, moving=pieceAt.get(m.from);
+ if(!moving){syncBoard();return}
+ // Captured piece is removed from the destination; it never sits in the center.
+ removePiece(m.to);
+ pieceAt.delete(m.from);
+ // Castling also animates the rook from its original square.
+ if(m.flags.includes('k')||m.flags.includes('q')){
+  const rank=m.color==='w'?'1':'8',rookFrom=m.flags.includes('k')?'h'+rank:'a'+rank,rookTo=m.flags.includes('k')?'f'+rank:'d'+rank;
+  const rook=pieceAt.get(rookFrom);if(rook){pieceAt.delete(rookFrom);pieceAt.set(rookTo,rook);animatePiece(rook,rookTo,360)}
+ }
+ if(m.promotion){
+  pieceGroup.remove(moving);
+  const promoted=pieceMesh(m.promotion,m.color);const [x,z]=coords(m.from);promoted.position.set(x,.13,z);pieceGroup.add(promoted);pieceAt.set(m.to,promoted);animatePiece(promoted,m.to,360);
+ }else{
+  pieceAt.set(m.to,moving);animatePiece(moving,m.to,360);
+ }
+}
+function statusText(){
+ if(game.isCheckmate())return game.turn()==='w'?'Checkmate — Robot wins!':'Checkmate — You win!';
+ if(game.isDraw())return 'Draw game.';
+ if(game.isCheck())return game.turn()==='w'?'White is in check.':'Black is in check.';
+ return game.turn()==='w'?'Your turn — White':'Robot thinking…';
+}
+function refresh(){
+ $('status').textContent=statusText();$('turn').textContent=game.turn()==='w'?'White to move':'Black to move';
+ $('history').textContent=game.history().join('   ')||'The game is ready.';$('undo').disabled=game.history().length===0;
+ highlight();
+}
+function highlight(){for(const [sq,tile] of Object.entries(tiles)){const a=selected===sq,b=legal.some(m=>m.to===sq);tile.material.emissive.setHex(a?0x6d8d29:b?0x285c78:0);tile.material.emissiveIntensity=a?.7:b?.6:0}}
+function announce(m){if(!voice)return;const utterance=new SpeechSynthesisUtterance(`${names[m.piece]} ${m.from.toUpperCase()} to ${m.to.toUpperCase()}.`);utterance.rate=.92;utterance.pitch=.9;speechSynthesis.cancel();speechSynthesis.speak(utterance)}
+function humanMove(to){
+ if(!selected||busy)return;
+ const m=game.move({from:selected,to,promotion:'q'});if(!m)return;
+ selected=null;legal=[];syncBoard(m);refresh();if(!game.isGameOver())setTimeout(robotMove,450);
+}
+function chooseSquare(sq){
+ if(busy||resultMessage||game.turn()!=='w'||game.isGameOver())return;
+ if(selected&&legal.some(m=>m.to===sq)){humanMove(sq);return}
+ const p=game.get(sq);if(p&&p.color==='w'){selected=sq;legal=game.moves({square:sq,verbose:true})}else{selected=null;legal=[]}
+ highlight();
+}
+function robotMove(){
+ if(game.isGameOver()||resultMessage||game.turn()!=='b'||busy)return;busy=true;
+ const level=$('difficulty').value,all=game.moves({verbose:true});
+ let chosen;
+ if(level==='easy'){
+  chosen=all[Math.floor(Math.random()*all.length)];
+ }else{
+  const depth=level==='hard'?3:1;
+  const scored=all.map(m=>{
+   game.move({from:m.from,to:m.to,promotion:'q'});
+   let score=evaluateBoard();
+   if(game.isCheckmate())score+=m.color==='b'?100000:-100000;
+   game.undo();
+   score+=(m.captured?level==='hard'?8:5:0)+(m.san.includes('+')?2:0)+Math.random()*.3;
+   return {m,score};
+  });
+  scored.sort((a,b)=>level==='hard'?a.score-b.score:b.score-a.score);
+  // Black prefers lower white-centric evaluation.
+  chosen=level==='medium'?scored[Math.floor(Math.random()*Math.min(4,scored.length))].m:scored[0].m;
+  if(level==='hard'&&depth>1){
+   // Small reply search to reduce obvious blunders.
+   let best=Infinity;
+   for(const item of scored.slice(0,Math.min(8,scored.length))){
+    game.move({from:item.m.from,to:item.m.to,promotion:'q'});
+    const replies=game.moves({verbose:true});let worst=-Infinity;
+    for(const reply of replies.slice(0,24)){
+     game.move({from:reply.from,to:reply.to,promotion:'q'});
+     const val=evaluateBoard();game.undo();worst=Math.max(worst,val);
+    }
+    game.undo();
+    if(worst<best){best=worst;chosen=item.m}
+   }
+  }
+ }
+ const played=game.move({from:chosen.from,to:chosen.to,promotion:'q'});
+ busy=false;if(played){syncBoard(played);refresh();announce(played)}
+}
+function evaluateBoard(){
+ const values={p:100,n:320,b:330,r:500,q:900,k:20000};let score=0;
+ for(const row of game.board())for(const p of row)if(p)score+=(p.color==='w'?1:-1)*values[p.type];
+ if(game.isCheck())score+=game.turn()==='w'?-25:25;
+ return score;
+}
+raycaster=new THREE.Raycaster();mouse=new THREE.Vector2();
+function boardHit(e){
+ const rect=renderer.domElement.getBoundingClientRect();mouse.set((e.clientX-rect.left)/rect.width*2-1,-((e.clientY-rect.top)/rect.height)*2+1);
+ raycaster.setFromCamera(mouse,camera);const hits=raycaster.intersectObjects(boardGroup.children,false);
+ return hits.find(h=>h.object.userData.square)?.object.userData.square||null;
+}
+renderer.domElement.addEventListener('pointerdown',e=>{
+ const sq=boardHit(e);drag={x:e.clientX,y:e.clientY,lastX:e.clientX,lastY:e.clientY,moved:false,onBoard:!!sq};
+ renderer.domElement.setPointerCapture(e.pointerId);
+});
+renderer.domElement.addEventListener('pointermove',e=>{
+ if(!drag||drag.onBoard)return;
+ const dx=e.clientX-drag.lastX,dy=e.clientY-drag.lastY;
+ if(Math.abs(e.clientX-drag.x)+Math.abs(e.clientY-drag.y)>4)drag.moved=true;
+ if(drag.moved){cameraAngle-=dx*.008;cameraHeight=Math.max(5.5,Math.min(15,cameraHeight+dy*.025));updateCamera()}
+ drag.lastX=e.clientX;drag.lastY=e.clientY;
+});
+renderer.domElement.addEventListener('pointerup',e=>{
+ if(!drag)return;const d=drag;drag=null;
+ if(!d.moved&&d.onBoard){const sq=boardHit(e);if(sq)chooseSquare(sq)}
+});
+renderer.domElement.addEventListener('pointercancel',()=>drag=null);
+function updateCamera(){camera.position.set(Math.sin(cameraAngle)*cameraRadius,cameraHeight,Math.cos(cameraAngle)*cameraRadius);camera.lookAt(0,0,0)}
+function resize(){const w=$('stage').clientWidth,h=$('stage').clientHeight;camera.aspect=w/h;camera.updateProjectionMatrix();renderer.setSize(w,h,false)}
+new ResizeObserver(resize).observe($('stage'));resize();updateCamera();
+function render(now){requestAnimationFrame(render);for(let i=animations.length-1;i>=0;i--)if(!animations[i](now))animations.splice(i,1);renderer.render(scene,camera)}requestAnimationFrame(render);
+$('new').onclick=()=>{speechSynthesis?.cancel();game.reset();selected=null;legal=[];busy=false;resultMessage=null;syncBoard();refresh()};
+$('undo').onclick=()=>{if(busy||resultMessage)return;speechSynthesis?.cancel();game.undo();if(game.turn()==='b')game.undo();selected=null;legal=[];syncBoard();refresh()};
+
+$('draw').onclick=()=>{
+  if(busy||resultMessage||game.turn()!=='w'||game.isGameOver())return;
+  selected=null;legal=[];speechSynthesis?.cancel();
+  const evaluation=evaluateBoard();
+  // The robot accepts when the position is reasonably balanced; otherwise it declines.
+  const threshold=$('difficulty').value==='easy'?450:$('difficulty').value==='medium'?300:180;
+  const accepts=Math.abs(evaluation)<=threshold;
+  if(accepts){
+    resultMessage='Draw agreed — the game is a draw.';
+  }else{
+    resultMessage='Robot declined the draw. Your turn — White.';
+    setTimeout(()=>{
+      if(resultMessage==='Robot declined the draw. Your turn — White.'){
+        resultMessage=null;refresh();
+      }
+    },1800);
+  }
+  refresh();
+};
+$('resign').onclick=()=>{
+  if(resultMessage||game.isGameOver())return;
+  if(!confirm('Resign this game? The robot will win.'))return;
+  speechSynthesis?.cancel();selected=null;legal=[];resultMessage='You resigned — Robot wins!';
+  refresh();
+};
+
+$('voice').onclick=()=>{voice=!voice;$('voice').textContent='Robot voice: '+(voice?'On':'Off');if(!voice)speechSynthesis?.cancel()};
+$('resetcam').onclick=()=>{cameraAngle=Math.atan2(7.7,10.8);cameraRadius=13.3;cameraHeight=9.4;updateCamera()};
+syncBoard();refresh();
+</script>
+</body>
+</html>
